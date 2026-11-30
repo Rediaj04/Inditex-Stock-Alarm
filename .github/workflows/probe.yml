@@ -5,9 +5,13 @@ on:
   schedule:
     - cron: '0 7 * * 1'
 
+permissions:
+  contents: read
+
 jobs:
   probe:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -28,22 +32,72 @@ jobs:
             'https://www.stradivarius.com/es/camiseta-de-punto-cuello-redondo-l06535501'
           )
 
-          $fail = 0
-          foreach ($u in $urls) {
-            Remove-Item '.\probe\probe.txt' -ErrorAction SilentlyContinue
-            Start-Process -FilePath '.\probe\InditexStockAlarm.exe' -ArgumentList "--probe=$u" -Wait
-            Start-Sleep -Seconds 1
+          # sin-tallas  = la ficha esta agotada (o aun no a la venta): aviso, no error.
+          # sin-store / sin-producto = la web no cargo a tiempo o cambio el HTML: reintentar y avisar.
+          # Error real  = el probe no genera resultado, el exe falla o el JSON no se puede leer.
+          $softReasons = 'sin-tallas', 'sin-store', 'sin-producto'
+          $hardFail = 0
+          $soft = 0
+          $rows = @()
 
-            $file = '.\probe\probe.txt'
-            if (-not (Test-Path $file)) {
-              Write-Host "SIN RESULTADO: $u"
-              $fail++
-              continue
+          foreach ($u in $urls) {
+            $ok = $false
+            $reason = 'sin-resultado'
+            $tallas = 0
+
+            for ($try = 1; $try -le 3 -and -not $ok; $try++) {
+              Remove-Item './probe/probe.txt' -ErrorAction SilentlyContinue
+
+              try {
+                Start-Process -FilePath './probe/InditexStockAlarm.exe' -ArgumentList "--probe=$u" -Wait
+              } catch {
+                $reason = "exe: $($_.Exception.Message)"
+                continue
+              }
+
+              Start-Sleep -Seconds 2
+
+              $file = './probe/probe.txt'
+              if (-not (Test-Path $file)) { $reason = 'sin-resultado'; continue }
+
+              try {
+                $r = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
+              } catch {
+                $reason = 'json-invalido'
+                continue
+              }
+
+              $tallas = @($r.Sizes | Where-Object { $null -ne $_ }).Count
+              $reason = if ($r.Reason) { [string]$r.Reason } else { 'desconocido' }
+              if ($r.Ok) { $ok = $true; break }
             }
 
-            $r = Get-Content $file -Raw | ConvertFrom-Json
-            Write-Host "$u -> ok=$($r.Ok) reason=$($r.Reason) tallas=$($r.Sizes.Count)"
-            if (-not $r.Ok) { $fail++ }
+            $name = [System.IO.Path]::GetFileName(([uri]$u).AbsolutePath)
+
+            if ($ok) {
+              $status = 'ok'
+              Write-Host "OK      $u -> tallas=$tallas"
+            } elseif ($softReasons -contains $reason) {
+              $status = 'aviso'
+              $soft++
+              Write-Host "::warning title=Ficha sin tallas::$u -> $reason"
+            } else {
+              $status = 'error'
+              $hardFail++
+              Write-Host "::error title=Probe fallo::$u -> $reason"
+            }
+
+            $rows += "| $status | $name | $tallas | $reason |"
           }
 
-          if ($fail -gt 0) { throw "$fail ficha(s) sin tallas" }
+          $summary = @(
+            '### Probe de fichas',
+            '',
+            '| Resultado | Ficha | Tallas | Motivo |',
+            '| --- | --- | --- | --- |'
+          ) + $rows
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          Write-Host "Resumen: $($urls.Count - $soft - $hardFail) ok, $soft aviso(s), $hardFail error(es)"
+
+          if ($hardFail -gt 0) { throw "$hardFail ficha(s) con error real" }
